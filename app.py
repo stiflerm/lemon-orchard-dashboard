@@ -1250,6 +1250,14 @@ html,body{{
 </style>
 
 
+<script type="importmap">
+{{
+  "imports": {{
+    "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"
+  }}
+}}
+</script>
 </head>
 
 <body>
@@ -1277,7 +1285,534 @@ html,body{{
 <script id="scene-data" type="application/json">{scene_json}</script>
 <script id="glb-data" type="application/octet-stream">{glb_b64}</script>
 <script>
-(function(){{
+let primaryRenderer=null;
+async function originalViewer(){{
+  const startupStatus = document.getElementById('status');
+  startupStatus.textContent='Loading original high-detail 3D renderer…';
+  let timer;
+  const modules=await Promise.race([
+    Promise.all([import('three'),import('three/addons/controls/OrbitControls.js'),import('three/addons/loaders/GLTFLoader.js')]),
+    new Promise((_,reject)=>{{timer=setTimeout(()=>reject(new Error('3D library download timed out')),10000);}})
+  ]).finally(()=>clearTimeout(timer));
+  const [THREE,controlModule,loaderModule]=modules;
+  const {{OrbitControls}}=controlModule;
+  const {{GLTFLoader}}=loaderModule;
+const viewer = document.getElementById('viewer');
+const statusEl = document.getElementById('status');
+const errorEl = document.getElementById('error');
+const hoverCard = document.getElementById('hoverCard');
+const cardTitle = document.getElementById('cardTitle');
+const cardBody = document.getElementById('cardBody');
+const cardPin = document.getElementById('cardPin');
+
+function setStatus(s){{ statusEl.textContent = s; }}
+function fail(s){{ errorEl.textContent = s; console.error(s); }}
+
+const PAYLOAD = JSON.parse(document.getElementById('scene-data').textContent);
+const GLB_BASE64 = document.getElementById('glb-data').textContent.trim();
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x111111);
+
+// Point cloud and rule overlays share ONE parent transform.
+// This guarantees that every highlighted crown rotates/pans/orients
+// together with the orchard.
+const orchardGroup = new THREE.Group();
+scene.add(orchardGroup);
+
+const camera = new THREE.PerspectiveCamera(
+  48, innerWidth / innerHeight, 0.01, 5000
+);
+
+const renderer = new THREE.WebGLRenderer({{
+  antialias:false,
+  powerPreference:'high-performance'
+}});
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1.25));
+renderer.setSize(innerWidth, innerHeight);
+primaryRenderer = renderer;
+viewer.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.07;
+controls.screenSpacePanning = true;
+
+function makeCircleTexture(){{
+  const c = document.createElement('canvas');
+  c.width = 32;
+  c.height = 32;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0,0,32,32);
+  ctx.beginPath();
+  ctx.arc(16,16,14,0,Math.PI*2);
+  ctx.fillStyle = 'white';
+  ctx.fill();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
+}}
+const circleTexture = makeCircleTexture();
+
+function decodeBase64(base64){{
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for(let i=0; i<binary.length; i++) {{
+    bytes[i] = binary.charCodeAt(i);
+  }}
+  return bytes.buffer;
+}}
+
+function ringToShape(ring){{
+  if(!ring || ring.length < 3) return null;
+
+  const shape = new THREE.Shape();
+  shape.moveTo(ring[0][0], ring[0][1]);
+
+  for(let i=1; i<ring.length; i++){{
+    shape.lineTo(ring[i][0], ring[i][1]);
+  }}
+
+  shape.closePath();
+  return shape;
+}}
+
+function addOutline(ring, color, z, opacity=1.0, alwaysOnTop=false){{
+  if(!ring || ring.length < 2) return;
+
+  const pts = ring.map(
+    p => new THREE.Vector3(p[0], p[1], z)
+  );
+
+  const geometry = new THREE.BufferGeometry().setFromPoints(pts);
+  const material = new THREE.LineBasicMaterial({{
+    color:new THREE.Color(color),
+    transparent:opacity < 1,
+    opacity:opacity,
+    depthTest:!alwaysOnTop,
+    depthWrite:false
+  }});
+
+  const line = new THREE.Line(geometry, material);
+  line.renderOrder = alwaysOnTop ? 65 : 20;
+  orchardGroup.add(line);
+}}
+
+function ringCenter(ring){{
+  if(!ring || !ring.length) return [0,0];
+
+  let sx=0, sy=0, n=ring.length;
+  // Ignore duplicated closing vertex if present.
+  if(
+    n > 1 &&
+    ring[0][0] === ring[n-1][0] &&
+    ring[0][1] === ring[n-1][1]
+  ) n -= 1;
+
+  for(let i=0;i<n;i++){{
+    sx += ring[i][0];
+    sy += ring[i][1];
+  }}
+
+  return [sx/Math.max(n,1), sy/Math.max(n,1)];
+}}
+
+function makeTargetMarkerTexture(color){{
+  const c=document.createElement('canvas');
+  c.width=96; c.height=96;
+  const ctx=c.getContext('2d');
+  ctx.clearRect(0,0,96,96);
+
+  // Black shadow/edge.
+  ctx.beginPath();
+  ctx.arc(48,48,39,0,Math.PI*2);
+  ctx.fillStyle='#111111';
+  ctx.fill();
+
+  // White contrast ring.
+  ctx.beginPath();
+  ctx.arc(48,48,34,0,Math.PI*2);
+  ctx.fillStyle='#FFFFFF';
+  ctx.fill();
+
+  // Scenario colour.
+  ctx.beginPath();
+  ctx.arc(48,48,27,0,Math.PI*2);
+  ctx.fillStyle=color;
+  ctx.fill();
+
+  // Small white centre makes it readable over dark/bright backgrounds.
+  ctx.beginPath();
+  ctx.arc(48,48,5,0,Math.PI*2);
+  ctx.fillStyle='#FFFFFF';
+  ctx.fill();
+
+  const tex=new THREE.CanvasTexture(c);
+  tex.needsUpdate=true;
+  return tex;
+}}
+
+function makeReferenceMarkerTexture(){{
+  const c=document.createElement('canvas');
+  c.width=96; c.height=96;
+  const ctx=c.getContext('2d');
+  ctx.clearRect(0,0,96,96);
+
+  // Black outer edge.
+  ctx.beginPath();
+  ctx.arc(48,48,39,0,Math.PI*2);
+  ctx.strokeStyle='#111111';
+  ctx.lineWidth=9;
+  ctx.stroke();
+
+  // Bright yellow reference halo.
+  ctx.beginPath();
+  ctx.arc(48,48,31,0,Math.PI*2);
+  ctx.strokeStyle='#FFD400';
+  ctx.lineWidth=12;
+  ctx.stroke();
+
+  // White inner edge keeps the halo visible on both soil and foliage.
+  ctx.beginPath();
+  ctx.arc(48,48,23,0,Math.PI*2);
+  ctx.strokeStyle='#FFFFFF';
+  ctx.lineWidth=5;
+  ctx.stroke();
+
+  const tex=new THREE.CanvasTexture(c);
+  tex.needsUpdate=true;
+  return tex;
+}}
+
+function addScreenMarker(x,y,z,texture,sizePx,kind,userData,renderOrder){{
+  const geometry=new THREE.BufferGeometry();
+  geometry.setAttribute(
+    'position',
+    new THREE.Float32BufferAttribute([x,y,z],3)
+  );
+
+  const material=new THREE.PointsMaterial({{
+    size:sizePx,
+    sizeAttenuation:false,
+    map:texture,
+    transparent:true,
+    alphaTest:0.08,
+    depthTest:false,
+    depthWrite:false
+  }});
+
+  const marker=new THREE.Points(geometry,material);
+  marker.renderOrder=renderOrder;
+  marker.userData.kind=kind;
+  Object.assign(marker.userData,userData || {{}});
+  interactiveObjects.push(marker);
+  orchardGroup.add(marker);
+  return marker;
+}}
+
+const interactiveObjects = [];
+const zOverlay = Number(PAYLOAD.overlay_z || 8.6);
+
+// Rule-based highlighted crowns.
+const targetColor = PAYLOAD.target_color || '#E74C3C';
+const targetMarkerTexture = makeTargetMarkerTexture(targetColor);
+const referenceMarkerTexture = makeReferenceMarkerTexture();
+
+for(const item of (PAYLOAD.targets || [])){{
+  const itemZ = Number(item.z ?? zOverlay);
+  const rings = item.rings || [];
+
+  for(const ring of rings){{
+    const shape = ringToShape(ring);
+    if(!shape) continue;
+
+    const geometry = new THREE.ShapeGeometry(shape);
+    const material = new THREE.MeshBasicMaterial({{
+      color:new THREE.Color(targetColor),
+      transparent:true,
+      opacity:0.48,
+      side:THREE.DoubleSide,
+      depthTest:true,
+      depthWrite:false
+    }});
+
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.z = itemZ;
+    mesh.renderOrder = 30;
+    mesh.userData.kind = 'tree';
+    mesh.userData.tree_id = item.tree_id;
+    mesh.userData.rows = item.rows || [];
+    interactiveObjects.push(mesh);
+    orchardGroup.add(mesh);
+
+    addOutline(
+      ring,
+      targetColor,
+      itemZ + 0.020,
+      1.0,
+      false
+    );
+  }}
+
+  // Constant-screen-size marker remains obvious even when the orchard is zoomed out.
+  if(rings.length){{
+    const center = ringCenter(rings[0]);
+    addScreenMarker(
+      center[0],
+      center[1],
+      itemZ + 0.12,
+      targetMarkerTexture,
+      19,
+      'tree',
+      {{
+        tree_id:item.tree_id,
+        rows:item.rows || []
+      }},
+      60
+    );
+  }}
+}}
+
+// Ground spectroradiometer reference trees.
+// A larger yellow halo is intentionally drawn AFTER the scenario markers.
+// If a reference tree is also flagged, both symbols remain visible.
+for(const item of (PAYLOAD.validation || [])){{
+  const itemZ = Number(item.z ?? zOverlay);
+  const rings = item.rings || [];
+
+  for(const ring of rings){{
+    addOutline(
+      ring,
+      '#FFD400',
+      itemZ + 0.040,
+      1.0,
+      true
+    );
+  }}
+
+  if(rings.length){{
+    const center = ringCenter(rings[0]);
+    addScreenMarker(
+      center[0],
+      center[1],
+      itemZ + 0.16,
+      referenceMarkerTexture,
+      29,
+      'reference',
+      {{
+        tree_id:item.tree_id,
+        ground_sample:item.ground_sample,
+        rows:item.rows || []
+      }},
+      70
+    );
+  }}
+}}
+
+// Planting gaps, when the GAPS scenario is selected.
+for(const item of (PAYLOAD.gaps || [])){{
+  const geometry = new THREE.SphereGeometry(0.55, 18, 12);
+  const material = new THREE.MeshBasicMaterial({{
+    color:new THREE.Color('#C0392B'),
+    depthTest:false,
+    depthWrite:false
+  }});
+
+  const marker = new THREE.Mesh(geometry, material);
+  marker.position.set(item.x, item.y, zOverlay + 0.55);
+  marker.renderOrder = 35;
+  marker.userData.kind = 'gap';
+  marker.userData.rows = item.rows || [];
+  interactiveObjects.push(marker);
+  orchardGroup.add(marker);
+}}
+
+function showCard(obj, pinned){{
+  if(!obj){{
+    hoverCard.style.display = 'none';
+    return;
+  }}
+
+  const rows = obj.userData.rows || [];
+  const kind = obj.userData.kind;
+
+  if(kind === 'tree'){{
+    cardTitle.textContent = 'Tree ' + String(obj.userData.tree_id);
+  }} else if(kind === 'reference'){{
+    const sample = obj.userData.ground_sample
+      ? ' · Field ' + String(obj.userData.ground_sample)
+      : '';
+    cardTitle.textContent =
+      'Ground reference — Tree ' + String(obj.userData.tree_id) + sample;
+  }} else {{
+    cardTitle.textContent = 'Planting gap';
+  }}
+
+  cardBody.innerHTML = '';
+
+  const table = document.createElement('table');
+
+  for(const row of rows){{
+    const tr = document.createElement('tr');
+    const td1 = document.createElement('td');
+    const td2 = document.createElement('td');
+
+    td1.textContent = String(row.label || '');
+    td2.textContent = String(row.value || 'NA');
+
+    tr.appendChild(td1);
+    tr.appendChild(td2);
+    table.appendChild(tr);
+  }}
+
+  cardBody.appendChild(table);
+  cardPin.textContent = pinned
+    ? 'Pinned — click empty space to close'
+    : 'Click this crown to pin the popup';
+
+  hoverCard.style.display = 'block';
+}}
+
+const raycaster = new THREE.Raycaster();
+raycaster.params.Points.threshold = 1.4;
+const pointer = new THREE.Vector2();
+let pinnedObject = null;
+let hoverObject = null;
+
+function pickedObject(event){{
+  if(!interactiveObjects.length) return null;
+
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+  pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+
+  raycaster.setFromCamera(pointer, camera);
+
+  const hits = raycaster.intersectObjects(interactiveObjects, false);
+  return hits.length ? hits[0].object : null;
+}}
+
+renderer.domElement.addEventListener('pointermove', (event) => {{
+  const obj = pickedObject(event);
+  hoverObject = obj;
+  renderer.domElement.style.cursor = obj ? 'pointer' : 'grab';
+
+  if(!pinnedObject){{
+    showCard(obj, false);
+  }}
+}});
+
+renderer.domElement.addEventListener('click', (event) => {{
+  const obj = pickedObject(event);
+
+  if(obj){{
+    pinnedObject = obj;
+    showCard(obj, true);
+  }} else {{
+    pinnedObject = null;
+    showCard(hoverObject, false);
+  }}
+}});
+
+function showCloud(gltf){{
+  const root = gltf.scene;
+  let totalPoints = 0;
+  let pointObjects = 0;
+
+  root.traverse((obj) => {{
+    if(!obj.isPoints) return;
+
+    pointObjects += 1;
+    const pos = obj.geometry?.attributes?.position;
+    if(pos) totalPoints += pos.count;
+
+    obj.material = new THREE.PointsMaterial({{
+      size:1.6,
+      sizeAttenuation:false,
+      vertexColors:true,
+      map:circleTexture,
+      alphaTest:0.45,
+      transparent:false,
+      depthWrite:true
+    }});
+  }});
+
+  if(pointObjects === 0){{
+    throw new Error('No THREE.Points primitive was detected.');
+  }}
+
+  orchardGroup.add(root);
+
+  const box = new THREE.Box3().setFromObject(root);
+  if(box.isEmpty()){{
+    throw new Error('3D cloud has empty bounds.');
+  }}
+
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  const d = Math.max(size.x, size.y, size.z);
+
+  controls.target.copy(center);
+
+  camera.position.set(
+    center.x + d * 0.80,
+    center.y - d * 1.00,
+    center.z + d * 0.55
+  );
+
+  camera.near = Math.max(0.01, d / 10000);
+  camera.far = Math.max(1000, d * 30);
+  camera.updateProjectionMatrix();
+
+  controls.minDistance = Math.max(0.2, d * 0.002);
+  controls.maxDistance = d * 8;
+  controls.update();
+
+  let overlayText = '';
+  if((PAYLOAD.targets || []).length){{
+    overlayText = ' · ' + PAYLOAD.targets.length.toLocaleString() +
+      ' highlighted crowns';
+  }} else if((PAYLOAD.gaps || []).length){{
+    overlayText = ' · ' + PAYLOAD.gaps.length.toLocaleString() +
+      ' planting gaps';
+  }}
+
+  setStatus(
+    'Loaded: ' + totalPoints.toLocaleString() +
+    ' RGB points · Original high-detail renderer' + overlayText
+  );
+}}
+
+const loader = new GLTFLoader();
+
+setStatus('Decoding 3D orchard…');
+const arrayBuffer = decodeBase64(GLB_BASE64);
+setStatus('Building original 3D scene…');
+const gltf = await new Promise((resolve,reject) => {{
+  loader.parse(arrayBuffer, '', resolve, reject);
+}});
+showCloud(gltf);
+// Draw once before declaring the original rendering path successful.
+renderer.render(scene,camera);
+document.getElementById('glb-data').remove();
+
+addEventListener('resize', () => {{
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+}});
+
+function animate(){{
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}}
+animate();
+
+}}
+function compatibilityViewer(){{
+
 'use strict';
 const statusEl=document.getElementById('status'), errorEl=document.getElementById('error'), viewer=document.getElementById('viewer');
 const card=document.getElementById('hoverCard'), cardTitle=document.getElementById('cardTitle'), cardBody=document.getElementById('cardBody'), cardPin=document.getElementById('cardPin');
@@ -1321,17 +1856,18 @@ function init(){{
  status('Initializing graphics…');
  let canvas=document.createElement('canvas');const overlay=document.createElement('canvas');
  canvas.style.cssText='position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab';overlay.style.cssText='position:absolute;inset:0;width:100%;height:100%;pointer-events:none';viewer.append(canvas,overlay);
- const gl=canvas.getContext('webgl',{{alpha:false,antialias:false,depth:true,powerPreference:'high-performance'}}) || canvas.getContext('experimental-webgl');
+ let gl=null; try {{gl=canvas.getContext('webgl',{{alpha:false,antialias:false,depth:true,powerPreference:'high-performance'}}) || canvas.getContext('experimental-webgl');}} catch(e){{console.warn(e);}}
  let cpu=null;
  if(!gl){{const replacement=document.createElement('canvas');replacement.style.cssText=canvas.style.cssText;canvas.replaceWith(replacement);canvas=replacement;cpu=canvas.getContext('2d',{{alpha:false}});if(!cpu)throw Error('Neither WebGL nor Canvas graphics is available.');}}
  // Preserve every stored RGB point in both GPU and CPU modes.
  const sampleStep=1;
  let cpuPos=null,cpuCol=null;
- if(cpu){{const dv=new DataView(model.bytes.buffer,model.bytes.byteOffset,model.bytes.byteLength),n=Math.ceil(model.n/sampleStep);cpuPos=new Float32Array(n*3);cpuCol=new Uint8Array(n*3);for(let i=0,j=0;i<model.n;i+=sampleStep,j++){{for(let k=0;k<3;k++){{cpuPos[j*3+k]=dv.getFloat32(model.pos.offset+i*model.pos.stride+k*4,true);const o=model.col.offset+i*model.col.stride+k*model.col.step;cpuCol[j*3+k]=model.col.step===1?dv.getUint8(o):Math.round(255*Math.min(1,Math.max(0,dv.getFloat32(o,true))));}}}}}}
+ const srgbByte=v=>Math.round(255*(v<=.0031308?12.92*v:1.055*Math.pow(v,1/2.4)-.055));
+ if(cpu){{const dv=new DataView(model.bytes.buffer,model.bytes.byteOffset,model.bytes.byteLength),n=Math.ceil(model.n/sampleStep);cpuPos=new Float32Array(n*3);cpuCol=new Uint8Array(n*3);for(let i=0,j=0;i<model.n;i+=sampleStep,j++){{for(let k=0;k<3;k++){{cpuPos[j*3+k]=dv.getFloat32(model.pos.offset+i*model.pos.stride+k*4,true);const o=model.col.offset+i*model.col.stride+k*model.col.step;cpuCol[j*3+k]=srgbByte(model.col.step===1?dv.getUint8(o)/255:Math.min(1,Math.max(0,dv.getFloat32(o,true))));}}}}}}
  const ctx=overlay.getContext('2d');if(!ctx)throw Error('Canvas overlay unavailable.');
  canvas.addEventListener('webglcontextlost',e=>{{e.preventDefault();fail('Graphics context lost. Close other 3D tabs and refresh this page.');}});
  const vertex=`attribute vec3 aPos;attribute vec3 aColor;uniform vec3 uEye,uRight,uUp,uForward;uniform float uTan,uAspect,uNear,uFar,uPoint;varying vec3 vColor;void main(){{vec3 d=aPos-uEye;float z=dot(d,uForward);gl_Position=vec4(dot(d,uRight)/(uTan*uAspect),dot(d,uUp)/uTan,(uFar+uNear)/(uFar-uNear)*z-2.0*uFar*uNear/(uFar-uNear),z);gl_PointSize=uPoint;vColor=aColor;}}`;
- const fragment=`precision mediump float;varying vec3 vColor;void main(){{vec2 d=gl_PointCoord-vec2(0.5);if(dot(d,d)>0.25)discard;gl_FragColor=vec4(vColor,1.0);}}`;
+ const fragment=`precision mediump float;varying vec3 vColor;void main(){{vec2 d=gl_PointCoord-vec2(0.5);if(dot(d,d)>0.19140625)discard;vec3 c=clamp(vColor,0.0,1.0);vec3 srgb=mix(12.92*c,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c));gl_FragColor=vec4(srgb,1.0);}}`;
  function shader(type,code){{const sh=gl.createShader(type);gl.shaderSource(sh,code);gl.compileShader(sh);if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(sh));return sh;}}
  let u={{}};
  if(gl){{const program=gl.createProgram();gl.attachShader(program,shader(gl.VERTEX_SHADER,vertex));gl.attachShader(program,shader(gl.FRAGMENT_SHADER,fragment));gl.linkProgram(program);if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));gl.useProgram(program);
@@ -1342,7 +1878,7 @@ function init(){{
  model.bytes=null;
  const target=model.min.map((x,i)=>(x+model.max[i])/2), extent=Math.max(1,...model.max.map((x,i)=>x-model.min[i]));
  const tan=Math.tan(48*Math.PI/360),near=Math.max(.01,extent/10000),far=extent*30+1000;
- let az=-Math.PI/2,el=75*Math.PI/180,dist=extent*1.75,W=1,H=1,dpr=1,eye,right,up,forward,pending=false,hit=[],pinned=null,hover=null;
+ let az=Math.atan2(-1,.8),el=Math.atan2(.55,Math.hypot(.8,1)),dist=extent*Math.hypot(.8,1,.55),W=1,H=1,dpr=1,eye,right,up,forward,pending=false,hit=[],pinned=null,hover=null;
  const color=payload.target_color||'#E74C3C',baseZ=Number(payload.overlay_z||8.6);
  function cross(a,b){{return [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];}}
  function norm(a){{const l=Math.hypot(...a)||1;return a.map(x=>x/l);}}
@@ -1351,10 +1887,10 @@ function init(){{
  const items=[];for(const [kind,arr] of [['tree',payload.targets||[]],['reference',payload.validation||[]]])for(const item of arr){{if(item.rings&&item.rings.length)items.push({{kind,item,z:Number(item.z??baseZ),xy:center(item.rings[0])}});}}for(const item of payload.gaps||[])items.push({{kind:'gap',item,z:baseZ+.55,xy:[item.x,item.y]}});
  function project(x,y,z){{const d=[x-eye[0],y-eye[1],z-eye[2]],q=dot(d,forward);if(q<=near)return null;return [W/2+dot(d,right)/q/tan*H/2,H/2-dot(d,up)/q/tan*H/2,q];}}
  function circle(x,y,r,fill,stroke,width){{ctx.beginPath();ctx.arc(x,y,r,0,2*Math.PI);if(fill){{ctx.fillStyle=fill;ctx.fill();}}if(stroke){{ctx.strokeStyle=stroke;ctx.lineWidth=width;ctx.stroke();}}}}
- function pointDiameter(){{return Math.max(2.4,Math.min(5.0,2.4*Math.sqrt(extent*1.75/dist)));}}
+ function pointDiameter(){{return 1.6;}}
  function draw(){{pending=false;if(failed)return;eye=[target[0]+dist*Math.cos(el)*Math.cos(az),target[1]+dist*Math.cos(el)*Math.sin(az),target[2]+dist*Math.sin(el)];forward=norm(target.map((x,i)=>x-eye[i]));right=norm(cross(forward,[0,0,1]));up=cross(right,forward);
  if(gl){{gl.viewport(0,0,canvas.width,canvas.height);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.uniform3fv(u.Eye,eye);gl.uniform3fv(u.Right,right);gl.uniform3fv(u.Up,up);gl.uniform3fv(u.Forward,forward);gl.uniform1f(u.Tan,tan);gl.uniform1f(u.Aspect,W/H);gl.uniform1f(u.Near,near);gl.uniform1f(u.Far,far);gl.uniform1f(u.Point,pointDiameter()*dpr);gl.drawArrays(gl.POINTS,0,model.n);}}
- else{{const cw=canvas.width,ch=canvas.height,img=cpu.createImageData(cw,ch),pixels=new Uint32Array(img.data.buffer),depth=new Float32Array(cw*ch);pixels.fill(0xff111111);depth.fill(Infinity);const scale=H*dpr/(2*tan);const diameter=pointDiameter()*dpr, radius=diameter/2;const splat=[];for(let dy=-Math.floor(radius);dy<=Math.floor(radius);dy++)for(let dx=-Math.floor(radius);dx<=Math.floor(radius);dx++)if(dx*dx+dy*dy<=radius*radius)splat.push([dx,dy]);for(let i=0;i<cpuPos.length;i+=3){{const x=cpuPos[i]-eye[0],y=cpuPos[i+1]-eye[1],z=cpuPos[i+2]-eye[2],q=x*forward[0]+y*forward[1]+z*forward[2];if(q<=near)continue;const px=Math.round(cw/2+(x*right[0]+y*right[1]+z*right[2])*scale/q),py=Math.round(ch/2-(x*up[0]+y*up[1]+z*up[2])*scale/q);if(px<0||py<0||px>=cw||py>=ch)continue;const rgb=(0xff000000 | cpuCol[i+2]<<16 | cpuCol[i+1]<<8 | cpuCol[i])>>>0;for(let j=0;j<splat.length;j++){{const dx=splat[j][0],dy=splat[j][1];if(px+dx<0||py+dy<0||px+dx>=cw||py+dy>=ch)continue;const p=(py+dy)*cw+px+dx;if(q<depth[p]){{depth[p]=q;pixels[p]=rgb;}}}}}}cpu.putImageData(img,0,0);}}
+ else{{const cw=canvas.width,ch=canvas.height,img=cpu.createImageData(cw,ch),pixels=new Uint32Array(img.data.buffer),depth=new Float32Array(cw*ch);pixels.fill(0xff111111);depth.fill(Infinity);const scale=H*dpr/(2*tan);const radius=pointDiameter()*dpr*14/32, rr=radius*radius;for(let i=0;i<cpuPos.length;i+=3){{const x=cpuPos[i]-eye[0],y=cpuPos[i+1]-eye[1],z=cpuPos[i+2]-eye[2],q=x*forward[0]+y*forward[1]+z*forward[2];if(q<=near||q>far)continue;const px=cw/2+(x*right[0]+y*right[1]+z*right[2])*scale/q,py=ch/2-(x*up[0]+y*up[1]+z*up[2])*scale/q;if(px<-radius||py<-radius||px>cw+radius||py>ch+radius)continue;const rgb=(0xff000000 | cpuCol[i+2]<<16 | cpuCol[i+1]<<8 | cpuCol[i])>>>0;for(let iy=Math.max(0,Math.ceil(py-radius-.5));iy<=Math.min(ch-1,Math.floor(py+radius-.5));iy++)for(let ix=Math.max(0,Math.ceil(px-radius-.5));ix<=Math.min(cw-1,Math.floor(px+radius-.5));ix++){{const dx=ix+.5-px,dy=iy+.5-py;if(dx*dx+dy*dy>rr)continue;const p=iy*cw+ix;if(q<depth[p]){{depth[p]=q;pixels[p]=rgb;}}}}}}cpu.putImageData(img,0,0);}}
  ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,W,H);hit=[];
  for(const o of items){{if(o.kind==='gap')continue;for(const ring of o.item.rings){{const pts=ring.map(p=>project(p[0],p[1],o.z));if(pts.some(p=>!p)||pts.length<3)continue;ctx.beginPath();ctx.moveTo(pts[0][0],pts[0][1]);for(const p of pts.slice(1))ctx.lineTo(p[0],p[1]);ctx.closePath();if(o.kind==='tree'){{ctx.globalAlpha=.48;ctx.fillStyle=color;ctx.fill();ctx.globalAlpha=1;ctx.strokeStyle=color;ctx.lineWidth=1.2;}}else{{ctx.strokeStyle='#FFD400';ctx.lineWidth=1.6;}}ctx.stroke();}}}}
  for(const o of items){{const p=project(o.xy[0],o.xy[1],o.z+(o.kind==='reference'?.16:.12));if(!p)continue;const [x,y]=p;if(x<-30||x>W+30||y<-30||y>H+30)continue;if(o.kind==='reference'){{circle(x,y,13,null,'#111',5);circle(x,y,11,null,'#FFD400',4);circle(x,y,8,null,'#fff',1.4);}}else{{circle(x,y,9,'#111');circle(x,y,8,'#fff');circle(x,y,6,o.kind==='gap'?'#C0392B':color);circle(x,y,1.3,'#fff');}}hit.push({{x,y,o,r:o.kind==='reference'?15:10}});}}
@@ -1368,10 +1904,19 @@ function init(){{
  canvas.addEventListener('pointerup',e=>{{if(!drag)return;if(!drag.moved&&drag.button===0){{pinned=pick(e);show(pinned,!!pinned);}}drag=null;}});canvas.addEventListener('pointercancel',()=>{{drag=null;}});canvas.addEventListener('pointerleave',()=>{{if(!pinned)show(null,false);}});
  canvas.addEventListener('wheel',e=>{{e.preventDefault();dist=Math.max(.25,Math.min(extent*8,dist*Math.exp(e.deltaY*.001)));schedule();}},{{passive:false}});
  window.addEventListener('resize',resize);if(typeof ResizeObserver!=='undefined')new ResizeObserver(resize).observe(viewer);resize();
- status('Loaded: '+model.n.toLocaleString()+' RGB points (full GLB density) · '+(payload.targets||[]).length+' highlighted crowns · '+(gl?'GPU WebGL':'CPU compatibility mode')); 
+ status('Loaded: '+model.n.toLocaleString()+' RGB points (full GLB · original point size) · '+(payload.targets||[]).length+' highlighted crowns · '+(gl?'GPU WebGL':'CPU compatibility mode')); 
 }}
-status('Starting built-in 3D viewer…');setTimeout(()=>{{try{{init();}}catch(e){{fail(e);}}}},30);
-}})();
+status('Starting high-detail compatibility viewer…');setTimeout(()=>{{try{{init();}}catch(e){{fail(e);}}}},30);
+
+}}
+originalViewer().catch(e=>{{
+  console.warn('Original renderer unavailable:',e);
+  if(primaryRenderer){{try{{primaryRenderer.dispose();primaryRenderer.forceContextLoss();}}catch(_){{}}}}
+  document.getElementById('viewer').replaceChildren();
+  document.getElementById('hoverCard').style.display='none';
+  document.getElementById('error').textContent='';
+  compatibilityViewer();
+}});
 </script>
 </body>
 </html>
